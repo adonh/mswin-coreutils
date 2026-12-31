@@ -32,6 +32,29 @@ use windows_sys::w;
 
 const REG_PATH: *const u16 = w!(r"SOFTWARE\Microsoft\coreutils");
 const REG_DISABLED_UTILITIES: *const u16 = w!("DisabledUtilities");
+const REG_INSTALL_DIR: *const u16 = w!("InstallDir");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallScope {
+    Machine,
+    User,
+}
+
+impl InstallScope {
+    fn hive(self) -> Registry::HKEY {
+        match self {
+            Self::Machine => Registry::HKEY_LOCAL_MACHINE,
+            Self::User => Registry::HKEY_CURRENT_USER,
+        }
+    }
+
+    fn pwsh_arg(self) -> &'static str {
+        match self {
+            Self::Machine => "Machine",
+            Self::User => "User",
+        }
+    }
+}
 
 #[uucore::main(no_signals)]
 pub fn uumain<T: Args>(args: T) -> UResult<()> {
@@ -45,8 +68,10 @@ pub fn uumain<T: Args>(args: T) -> UResult<()> {
         None
     };
 
+    let app_dir = app_dir()?;
+    let scope = detect_install_scope(&app_dir)?;
     let utilities = utility_names();
-    let mut disabled = read_disabled_utilities()?;
+    let mut disabled = read_disabled_utilities(scope)?;
 
     match matches.subcommand() {
         Some((action @ ("enable" | "disable"), matches)) => {
@@ -77,14 +102,14 @@ pub fn uumain<T: Args>(args: T) -> UResult<()> {
                 ));
             }
 
-            if !ensure_elevated(matches, action, &requested)? {
+            if !ensure_elevated(scope, matches, action, &requested)? {
                 return Ok(());
             }
 
-            write_disabled_utilities(&disabled)?;
-            sync_install("refresh", &utilities, &disabled)
+            write_disabled_utilities(scope, &disabled)?;
+            sync_install(scope, &app_dir, "refresh", &utilities, &disabled)
         }
-        Some(("refresh", _)) => sync_install("", &utilities, &disabled),
+        Some(("refresh", _)) => sync_install(scope, &app_dir, "", &utilities, &disabled),
         Some(("status", _)) => {
             for utility_name in utilities {
                 let status = if disabled.contains(utility_name) {
@@ -185,11 +210,12 @@ fn connect_stdout_pipe(path: &Path) -> UResult<OwnedHandle> {
 }
 
 fn ensure_elevated(
+    scope: InstallScope,
     matches: &ArgMatches,
     action: &str,
     utilities: &BTreeSet<String>,
 ) -> UResult<bool> {
-    if unsafe { Shell::IsUserAnAdmin() != 0 } {
+    if scope == InstallScope::User || unsafe { Shell::IsUserAnAdmin() != 0 } {
         Ok(true)
     } else {
         if matches.get_flag("no-elevate") {
@@ -241,11 +267,12 @@ fn elevate(action: &str, utilities: &BTreeSet<String>) -> UResult<()> {
 }
 
 fn sync_install(
+    scope: InstallScope,
+    app_dir: &Path,
     pwsh_install_action: &str,
     utility_names: &BTreeSet<&str>,
     disabled: &BTreeSet<String>,
 ) -> UResult<()> {
-    let app_dir = app_dir()?;
     let bin_dir = app_dir.join("bin");
     let cmd_dir = app_dir.join("cmd");
     let coreutils_exe = app_dir.join("coreutils.exe");
@@ -279,6 +306,8 @@ fn sync_install(
             .arg(&script)
             .arg("-Action")
             .arg(pwsh_install_action)
+            .arg("-InstallScope")
+            .arg(scope.pwsh_arg())
             .arg("-CmdDir")
             .arg(cmd_dir)
             .status()
@@ -367,17 +396,81 @@ fn sync_hardlink(
     Ok(())
 }
 
-fn read_disabled_utilities() -> UResult<BTreeSet<String>> {
-    OwnedHKEY::get_multi_sz_value(
-        Registry::HKEY_LOCAL_MACHINE,
-        REG_PATH,
-        REG_DISABLED_UTILITIES,
-    )
-    .map(|data| parse_multi_sz(&data))
+fn detect_install_scope(app_dir: &Path) -> UResult<InstallScope> {
+    let hklm_dir =
+        OwnedHKEY::get_sz_value(Registry::HKEY_LOCAL_MACHINE, REG_PATH, REG_INSTALL_DIR)?;
+    if hklm_dir
+        .as_deref()
+        .is_some_and(|dir| paths_match(app_dir, dir))
+    {
+        return Ok(InstallScope::Machine);
+    }
+    let hkcu_dir =
+        OwnedHKEY::get_sz_value(Registry::HKEY_CURRENT_USER, REG_PATH, REG_INSTALL_DIR)?;
+    Ok(resolve_scope_from_dirs(
+        app_dir,
+        hklm_dir.as_deref(),
+        hkcu_dir.as_deref(),
+    ))
 }
 
-fn write_disabled_utilities(disabled: &BTreeSet<String>) -> UResult<()> {
-    let key = OwnedHKEY::create_key(Registry::HKEY_LOCAL_MACHINE, REG_PATH)?;
+fn resolve_scope_from_dirs(
+    app_dir: &Path,
+    hklm_install_dir: Option<&Path>,
+    hkcu_install_dir: Option<&Path>,
+) -> InstallScope {
+    if hklm_install_dir.is_some_and(|dir| paths_match(app_dir, dir)) {
+        InstallScope::Machine
+    } else if hkcu_install_dir.is_some_and(|dir| paths_match(app_dir, dir)) {
+        InstallScope::User
+    } else {
+        InstallScope::Machine
+    }
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    normalize_dir_for_compare(a) == normalize_dir_for_compare(b)
+}
+
+fn normalize_dir_for_compare(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_dir_str(&resolved.to_string_lossy())
+}
+
+fn normalize_dir_str(raw: &str) -> String {
+    let mut s = raw.replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        s = stripped.to_string();
+    }
+    while !is_drive_root(&s) && s.ends_with('\\') {
+        s.pop();
+    }
+    if is_drive_prefix(&s) {
+        s.push('\\');
+    }
+    s.to_lowercase()
+}
+
+fn is_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_drive_root(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+}
+
+fn read_disabled_utilities(scope: InstallScope) -> UResult<BTreeSet<String>> {
+    OwnedHKEY::get_multi_sz_value(scope.hive(), REG_PATH, REG_DISABLED_UTILITIES)
+        .map(|data| parse_multi_sz(&data))
+}
+
+fn write_disabled_utilities(scope: InstallScope, disabled: &BTreeSet<String>) -> UResult<()> {
+    let key = OwnedHKEY::create_key(scope.hive(), REG_PATH)?;
     if disabled.is_empty() {
         let ret = unsafe { Registry::RegDeleteValueW(key.get(), REG_DISABLED_UTILITIES) };
         if ret != 0 && ret != Foundation::ERROR_FILE_NOT_FOUND {
@@ -444,6 +537,57 @@ impl OwnedHKEY {
             Registry::RegCreateKeyW(key, subkey, &mut result)
         })?;
         Ok(Self(result))
+    }
+
+    fn get_sz_value(
+        key: Registry::HKEY,
+        subkey: *const u16,
+        value: *const u16,
+    ) -> UResult<Option<PathBuf>> {
+        let mut bytes = 0u32;
+        let ret = unsafe {
+            Registry::RegGetValueW(
+                key,
+                subkey,
+                value,
+                Registry::RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if ret == Foundation::ERROR_FILE_NOT_FOUND || ret == Foundation::ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        reg_check_result("failed to read from registry", ret)?;
+        if bytes < size_of::<u16>() as u32 {
+            return Ok(None);
+        }
+
+        let mut data: Vec<u16> = vec![0u16; (bytes as usize).div_ceil(size_of::<u16>())];
+        bytes = (data.len() * size_of::<u16>()) as u32;
+
+        reg_check_result("failed to read from registry", unsafe {
+            Registry::RegGetValueW(
+                key,
+                subkey,
+                value,
+                Registry::RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        })?;
+
+        let len = bytes as usize / size_of::<u16>();
+        let mut slice = &data[..len];
+        while let Some((&0, rest)) = slice.split_last() {
+            slice = rest;
+        }
+        if slice.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(String::from_utf16_lossy(slice))))
     }
 
     fn get_multi_sz_value(
@@ -605,5 +749,66 @@ fn reg_check_result(context: &str, result: u32) -> UResult<()> {
         Ok(())
     } else {
         Err(io::Error::from_raw_os_error(result as i32).map_err_context(|| context.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InstallScope, normalize_dir_str, paths_match, resolve_scope_from_dirs};
+    use std::path::Path;
+
+    #[test]
+    fn scope_detection_matches_user_install_dir() {
+        let app = Path::new(r"C:\Users\alice\AppData\Local\Programs\coreutils");
+        let hkcu = Path::new(r"C:\Users\alice\AppData\Local\Programs\coreutils");
+        assert_eq!(
+            resolve_scope_from_dirs(app, None, Some(hkcu)),
+            InstallScope::User
+        );
+    }
+
+    #[test]
+    fn scope_detection_handles_case_trailing_slashes_and_verbatim_prefix() {
+        let app = Path::new(r"\\?\c:\users\alice\appdata\local\programs\coreutils\");
+        let hkcu = Path::new(r"C:/Users/Alice/AppData/Local/Programs/coreutils///");
+        assert!(paths_match(app, hkcu));
+        assert_eq!(
+            resolve_scope_from_dirs(app, None, Some(hkcu)),
+            InstallScope::User
+        );
+        assert_eq!(normalize_dir_str(r"C:\"), r"c:\");
+        assert_eq!(normalize_dir_str(r"c:"), r"c:\");
+        assert_eq!(normalize_dir_str(r"\\?\C:\Tools\"), r"c:\tools");
+    }
+
+    #[test]
+    fn scope_detection_prefers_hklm_over_spoofed_hkcu() {
+        let machine_app = Path::new(r"C:\Program Files\coreutils");
+        // Even if HKCU InstallDir is set to the machine install dir, HKLM takes precedence.
+        assert_eq!(
+            resolve_scope_from_dirs(machine_app, Some(machine_app), Some(machine_app)),
+            InstallScope::Machine
+        );
+    }
+
+    #[test]
+    fn scope_detection_defaults_to_machine_on_mismatch_or_missing() {
+        let machine_app = Path::new(r"C:\Program Files\coreutils");
+        let user_dir = Path::new(r"C:\Users\alice\AppData\Local\Programs\coreutils");
+        // Coexistence: machine install binary does not match HKCU InstallDir.
+        assert_eq!(
+            resolve_scope_from_dirs(machine_app, Some(machine_app), Some(user_dir)),
+            InstallScope::Machine
+        );
+        // Coexistence: user install binary does not match HKLM InstallDir.
+        assert_eq!(
+            resolve_scope_from_dirs(user_dir, Some(machine_app), Some(user_dir)),
+            InstallScope::User
+        );
+        // Legacy install: no HKLM or HKCU InstallDir recorded.
+        assert_eq!(
+            resolve_scope_from_dirs(machine_app, None, None),
+            InstallScope::Machine
+        );
     }
 }

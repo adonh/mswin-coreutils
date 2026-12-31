@@ -34,6 +34,15 @@ Install Coreutils for Windows with WinGet:
 winget install Microsoft.Coreutils
 ```
 
+Or install for the current user only (without administrator privileges):
+
+```powershell
+winget install Microsoft.Coreutils --scope user
+```
+
+> [!NOTE]
+> For per-user installs, Coreutils is added to your user `PATH`, which Windows evaluates after the system `PATH` (including `C:\Windows\System32`). In CMD, built-ins in `System32` (such as `find.exe`, `sort.exe`, and `hostname.exe`) take precedence over a per-user install. PowerShell 7.4+ integration still routes interactive commands to Coreutils via `.cmd` shims. Use a machine-scope install if you need Coreutils to shadow `System32` built-ins in CMD.
+
 Or grab the latest build from our [Release Page](https://github.com/microsoft/coreutils/releases/latest).
 
 <br/>
