@@ -6,7 +6,9 @@ use std::ptr;
 use std::slice;
 
 use windows_sys::Win32::System::Environment::GetCommandLineW;
-use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+};
 use windows_sys::w;
 
 unsafe extern "C" {
@@ -35,22 +37,45 @@ pub fn is_ntfind_invocation() -> bool {
     }
 }
 
-fn default_find_is_nt() -> bool {
-    // DefaultFind registry value: 0 (or missing) = DOS find, 1 = GNU find.
+fn read_reg_dword(
+    hive: windows_sys::Win32::System::Registry::HKEY,
+    value_name: *const u16,
+) -> Option<u32> {
     let mut val: u32 = 0;
-    let mut size = 4u32;
+    let mut size = size_of::<u32>() as u32;
     let ret = unsafe {
         RegGetValueW(
-            HKEY_LOCAL_MACHINE,
+            hive,
             w!("SOFTWARE\\Microsoft\\coreutils"),
-            w!("DefaultFind"),
+            value_name,
             RRF_RT_REG_DWORD,
             ptr::null_mut(),
             &mut val as *mut u32 as *mut _,
             &mut size,
         )
     };
-    ret != 0 || val == 0
+    (ret == 0).then_some(val)
+}
+
+fn resolve_default_is_nt(hkcu: Option<u32>, hklm: Option<u32>) -> bool {
+    // 0 (or missing in both hives) = DOS flavor, non-zero = GNU flavor.
+    // An explicit HKCU value overrides HKLM, including HKCU = 0 overriding HKLM = 1.
+    hkcu.or(hklm).is_none_or(|v| v == 0)
+}
+
+fn read_default_is_nt(value_name: *const u16) -> bool {
+    let hkcu = read_reg_dword(HKEY_CURRENT_USER, value_name);
+    let hklm = if hkcu.is_some() {
+        None
+    } else {
+        read_reg_dword(HKEY_LOCAL_MACHINE, value_name)
+    };
+    resolve_default_is_nt(hkcu, hklm)
+}
+
+fn default_find_is_nt() -> bool {
+    // DefaultFind registry value: 0 (or missing) = DOS find, 1 = GNU find.
+    read_default_is_nt(w!("DefaultFind"))
 }
 
 fn find_heuristic() -> Flavor {
@@ -251,20 +276,7 @@ pub fn is_ntsort_invocation(args: &[OsString]) -> bool {
 
 fn default_sort_is_nt() -> bool {
     // DefaultSort registry value: 0 (or missing) = DOS sort, 1 = GNU sort.
-    let mut val: u32 = 0;
-    let mut size = 4u32;
-    let ret = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            w!("SOFTWARE\\Microsoft\\coreutils"),
-            w!("DefaultSort"),
-            RRF_RT_REG_DWORD,
-            ptr::null_mut(),
-            &mut val as *mut u32 as *mut _,
-            &mut size,
-        )
-    };
-    ret != 0 || val == 0
+    read_default_is_nt(w!("DefaultSort"))
 }
 
 fn sort_heuristic(args: &[OsString]) -> Flavor {
@@ -312,10 +324,20 @@ fn token_eq_insensitive(token: &[u16], pattern: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Flavor, find_heuristic_impl};
+    use super::{Flavor, find_heuristic_impl, resolve_default_is_nt};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn default_flavor_precedence() {
+        assert!(resolve_default_is_nt(None, None));
+        assert!(!resolve_default_is_nt(Some(1), None));
+        assert!(resolve_default_is_nt(Some(0), Some(1)));
+        assert!(!resolve_default_is_nt(Some(1), Some(0)));
+        assert!(!resolve_default_is_nt(None, Some(1)));
+        assert!(resolve_default_is_nt(None, Some(0)));
     }
 
     #[test]

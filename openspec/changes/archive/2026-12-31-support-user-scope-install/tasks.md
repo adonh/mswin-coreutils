@@ -1,0 +1,21 @@
+# Tasks
+
+## 1. Scope-Aware Runtime (`src/nthelpers.rs` and `src/manager.rs`)
+
+- [x] 1.1 Update `src/nthelpers.rs` (`default_find_is_nt` and `default_sort_is_nt`) to query `HKEY_CURRENT_USER\SOFTWARE\Microsoft\coreutils` first and fall back to `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\coreutils` only when the `HKCU` value is absent, treating explicit `HKCU = 0` as DOS override; add unit tests for the precedence helper and verify with `cargo test nthelpers`
+- [x] 1.2 Add `InstallScope` (`Machine` | `User`) and `detect_install_scope` in `src/manager.rs` comparing `app_dir()` against `REG_SZ` `InstallDir` in `HKCU\SOFTWARE\Microsoft\coreutils` (defaulting to `Machine` for `HKLM` matches and legacy installs without `InstallDir`), with path normalization for case, trailing separators, and `\\?\` prefixes; add unit tests covering user match, machine match, coexistence, normalization, and legacy fallback and verify with `cargo test manager`
+- [x] 1.3 Wire `InstallScope` through `src/manager.rs`: read/write `DisabledUtilities` in the detected scope's hive (`HKCU` vs `HKLM`), skip UAC elevation in `ensure_elevated` for `InstallScope::User` while keeping elevation for `InstallScope::Machine`, and pass `-InstallScope <Machine|User>` when invoking `pwsh-install.ps1` in `sync_install`; verify the crate compiles and tests pass via `cargo test`
+
+## 2. Scope-Aware PowerShell Profile Integration (`src/pwsh-install.ps1`)
+
+- [x] 2.1 Add `[ValidateSet('Machine', 'User')][string]$InstallScope = 'Machine'` to `src/pwsh-install.ps1`, derive `$CoreutilsRegPath` and `$ProfilesRegPath` from `HKCU:` (`User`) vs `HKLM:` (`Machine`), reject `-Action Install -Scope AllUsers` when `-InstallScope User`, omit `Get-MsiPwshProfilePaths` in `Get-ProfilePlan` and `Get-RefreshProfilePlan` when `-InstallScope User`, and return early in `Update-PowerShellProfile` when `(!$Install -and $markerCount -eq 0)`; verify zero PowerShell syntax errors via `[System.Management.Automation.Language.Parser]::ParseFile` and confirm `-Action Install -Scope AllUsers -InstallScope User` exits with a validation error without touching files or registry
+
+## 3. Dual-Scope Inno Setup Installer (`coreutils.iss`) and Documentation (`README.md`)
+
+- [x] 3.1 Update `[Setup]`, `[Tasks]`, and `[Registry]` in `coreutils.iss`: add `PrivilegesRequiredOverridesAllowed=dialog` (keeping `PrivilegesRequired=admin` and `DefaultDirName={autopf}\coreutils`), change `addtopath` task description to `"Add to &PATH"`, switch all `[Registry]` entries from `Root: HKLM` to `Root: HKA`, and add the `InstallDir` (`{app}`) string value with `uninsdeletekey`; verify `coreutils.iss` parses cleanly (and compiles if `ISCC.exe` is installed)
+- [x] 3.2 Update `[Code]` in `coreutils.iss`: make `ModifyPath(Install)` scope-aware via `IsAdminInstallMode` (preserving `HKLM` pre-`System32` insertion in machine mode; handling missing/empty `HKCU\Environment\Path`, prepending/retaining position with `RegWriteExpandStringValue`, and deleting empty `Path` on uninstall in user mode), gate `g_PowerShellCanInstallForAllUsers` on `IsAdminInstallMode`, and pass `-InstallScope Machine` or `-InstallScope User` in `InstallPowerShellProfiles` for both install and uninstall; verify `coreutils.iss` compiles with `ISCC.exe` (when installed) or review Pascal script signatures/constants against Inno Setup 7 APIs
+- [x] 3.3 Update `README.md` under `## Install` to document per-user installation (`winget install Microsoft.Coreutils --scope user`) and add a note explaining the Windows `PATH` precedence caveat (User `PATH` is evaluated after System `PATH` / `System32` in CMD, whereas PowerShell 7.4+ integration routes through `.cmd` shims); verify formatting and command accuracy in `README.md`
+
+## 4. Integration Verification
+
+- [x] 4.1 Run `cargo test` to verify all Rust unit tests pass and inspect `git diff` across `coreutils.iss`, `src/pwsh-install.ps1`, `src/manager.rs`, `src/nthelpers.rs`, and `README.md` against both specs (`windows-installer` and `scope-aware-runtime`); if `ISCC.exe` is available locally, compile the installer and verify a non-admin `/CURRENTUSER` install, `coreutils-manager disable`/`enable`/`status`, and uninstall leave `HKLM` untouched and clean up `HKCU`
