@@ -20,6 +20,7 @@ MinVersion=10.0
 ArchitecturesAllowed={#ArchitecturesAllowed}
 ArchitecturesInstallIn64BitMode={#ArchitecturesAllowed}
 PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=dialog
 ChangesEnvironment=yes
 SolidCompression=yes
 WizardStyle=modern dynamic
@@ -34,7 +35,7 @@ SignedUninstallerDir={#SignedUninstallerDir}
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "addtopath"; Description: "Add to system &PATH"
+Name: "addtopath"; Description: "Add to &PATH"
 Name: "corefind"; Description: "find (may break Batch scripts)"; GroupDescription: "Prefer Coreutils- over DOS-style behavior when the invocation is ambiguous for:"
 Name: "coresort"; Description: "sort (may break non-UTF8 Batch scripts)"; GroupDescription: "Prefer Coreutils- over DOS-style behavior when the invocation is ambiguous for:"
 
@@ -54,11 +55,12 @@ Type: filesandordirs; Name: "{app}\*"
 Type: filesandordirs; Name: "{app}"
 
 [Registry]
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: none; ValueName: ""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: dword; ValueName: "DefaultFind"; ValueData: "0"; Tasks: not corefind; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: dword; ValueName: "DefaultFind"; ValueData: "1"; Tasks: corefind; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: dword; ValueName: "DefaultSort"; ValueData: "0"; Tasks: not coresort; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: dword; ValueName: "DefaultSort"; ValueData: "1"; Tasks: coresort; Flags: uninsdeletekey
+Root: HKA; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: none; ValueName: ""; Flags: uninsdeletekey
+Root: HKA; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: dword; ValueName: "DefaultFind"; ValueData: "0"; Tasks: not corefind; Flags: uninsdeletekey
+Root: HKA; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: dword; ValueName: "DefaultFind"; ValueData: "1"; Tasks: corefind; Flags: uninsdeletekey
+Root: HKA; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: dword; ValueName: "DefaultSort"; ValueData: "0"; Tasks: not coresort; Flags: uninsdeletekey
+Root: HKA; Subkey: "SOFTWARE\Microsoft\coreutils"; ValueType: dword; ValueName: "DefaultSort"; ValueData: "1"; Tasks: coresort; Flags: uninsdeletekey
 
 [Code]
 function CreateHardLink(lpFileName, lpExistingFileName: String; lpSecurityAttributes: LongWord): Boolean;
@@ -66,6 +68,7 @@ external 'CreateHardLinkW@kernel32.dll stdcall';
 
 const
     ENV_KEY = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+    USER_ENV_KEY = 'Environment';
     PWSH_SCOPE_NONE = 0;
     PWSH_SCOPE_CURRENTUSER = 1;
     PWSH_SCOPE_ALLUSERS = 2;
@@ -113,12 +116,92 @@ begin
     end;
 end;
 
+procedure ModifyUserPath(Install: Boolean);
+var
+    PathsBefore, PathsAfter: TArrayOfString;
+    PathsStringBefore: String;
+    I, Count, AppPathIndex: Integer;
+    Removed: Boolean;
+begin
+    if not RegQueryStringValue(HKCU, USER_ENV_KEY, 'Path', PathsStringBefore) then
+    begin
+        if Install then
+        begin
+            if not RegWriteExpandStringValue(HKCU, USER_ENV_KEY, 'Path', RemoveBackslashUnlessRoot(g_AppBinDirPath)) then
+                RaiseException('Failed to write user PATH');
+        end;
+        Exit;
+    end;
+
+    PathsBefore := StringSplit(PathsStringBefore, [';'], stExcludeEmpty);
+    if GetArrayLength(PathsBefore) = 0 then
+    begin
+        if Install then
+        begin
+            if not RegWriteExpandStringValue(HKCU, USER_ENV_KEY, 'Path', RemoveBackslashUnlessRoot(g_AppBinDirPath)) then
+                RaiseException('Failed to write user PATH');
+        end
+        else
+            RegDeleteValue(HKCU, USER_ENV_KEY, 'Path');
+        Exit;
+    end;
+
+    AppPathIndex := -1;
+    if Install then
+    begin
+        // Retain an existing index if already present; otherwise prepend.
+        AppPathIndex := 0;
+        for I := 0 to GetArrayLength(PathsBefore) - 1 do
+        begin
+            if PathStartsWith(PathsBefore[I], g_AppDirPath, True) then
+            begin
+                AppPathIndex := I;
+                Break;
+            end;
+        end;
+    end;
+
+    SetArrayLength(PathsAfter, GetArrayLength(PathsBefore) + 1);
+    Count := 0;
+    Removed := False;
+    for I := 0 to GetArrayLength(PathsBefore) - 1 do
+    begin
+        if I = AppPathIndex then
+        begin
+            PathsAfter[Count] := RemoveBackslashUnlessRoot(g_AppBinDirPath);
+            Count := Count + 1;
+        end;
+        if not PathStartsWith(PathsBefore[I], g_AppDirPath, True) then
+        begin
+            PathsAfter[Count] := PathsBefore[I];
+            Count := Count + 1;
+        end
+        else
+            Removed := True;
+    end;
+    SetArrayLength(PathsAfter, Count);
+
+    if (not Install) and (not Removed) then
+        Exit;
+
+    if Count = 0 then
+        RegDeleteValue(HKCU, USER_ENV_KEY, 'Path')
+    else if not RegWriteExpandStringValue(HKCU, USER_ENV_KEY, 'Path', StringJoin(';', PathsAfter)) then
+        RaiseException('Failed to write user PATH');
+end;
+
 procedure ModifyPath(Install: Boolean);
 var
     PathsBefore, PathsAfter: TArrayOfString;
     PathsStringBefore: String;
     I, Count, System32Index, AppPathIndex: Integer;
 begin
+    if not IsAdminInstallMode then
+    begin
+        ModifyUserPath(Install);
+        Exit;
+    end;
+
     if not RegQueryStringValue(HKLM, ENV_KEY, 'Path', PathsStringBefore) then
         RaiseException('Failed to read system PATH');
 
@@ -212,7 +295,7 @@ var
     Output: TExecOutput;
     Version: String;
 begin
-    g_PowerShellCanInstallForAllUsers := HasMsiPowerShell and (not HasMsixPowerShell);
+    g_PowerShellCanInstallForAllUsers := IsAdminInstallMode and HasMsiPowerShell and (not HasMsixPowerShell);
     g_HasUsablePowerShell := False;
     g_PowerShellExecutionPolicy := '';
     g_HasSupportedPowerShellExecutionPolicy := False;
@@ -264,16 +347,21 @@ end;
 
 procedure InstallPowerShellProfiles(Scope: Integer);
 var
-    Params: String;
+    Params, InstallScope: String;
 begin
-    Params := '-Action Uninstall';
+    if IsAdminInstallMode then
+        InstallScope := 'Machine'
+    else
+        InstallScope := 'User';
+
+    Params := '-Action Uninstall -InstallScope ' + InstallScope;
 
     if Scope <> PWSH_SCOPE_NONE then
     begin
         if Scope = PWSH_SCOPE_ALLUSERS then
-            Params := '-Action Install -Scope AllUsers'
+            Params := '-Action Install -Scope AllUsers -InstallScope ' + InstallScope
         else
-            Params := '-Action Install -Scope CurrentUser';
+            Params := '-Action Install -Scope CurrentUser -InstallScope ' + InstallScope;
         Params := Params + ' -CmdDir ' + AddQuotes(RemoveBackslashUnlessRoot(g_AppCmdDirPath));
     end;
 

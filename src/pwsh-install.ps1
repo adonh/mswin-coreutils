@@ -10,6 +10,8 @@ param(
     [string]$Action,
     [ValidateSet('AllUsers', 'CurrentUser')]
     [string]$Scope = 'AllUsers',
+    [ValidateSet('Machine', 'User')]
+    [string]$InstallScope = 'Machine',
     [string]$CmdDir = ''
 )
 
@@ -20,16 +22,21 @@ if ([Console]::IsOutputRedirected) {
     $PSStyle.OutputRendering = 'PlainText'
 }
 
+if ($Action -eq 'Install' -and $InstallScope -eq 'User' -and $Scope -eq 'AllUsers') {
+    throw 'Cannot use -Scope AllUsers when -InstallScope is User.'
+}
+
 $SectionMarker = '60b36fc6-2d59-49df-be51-28dd2f4c3c9a'
 $MarkerLine = "# DO NOT MODIFY -- coreutils -- $SectionMarker"
 # Earliest PowerShell that supports PSNativeCommandPreserveBytePipe.
 $MinPwshVersion = [version]'7.4.0'
-$CoreutilsRegPath = 'HKLM:\SOFTWARE\Microsoft\coreutils'
+$RegRoot = if ($InstallScope -eq 'User') { 'HKCU:' } else { 'HKLM:' }
+$CoreutilsRegPath = "$RegRoot\SOFTWARE\Microsoft\coreutils"
 # A REG_MULTI_SZ list of utility names (e.g. "ls") that the user has disabled.
 $DisabledUtilitiesRegName = 'DisabledUtilities'
 # Contains SID --> Microsoft.PowerShell_profile.ps1 mappings,
 # such that we can clean them up on uninstall.
-$ProfilesRegPath = 'HKLM:\SOFTWARE\Microsoft\coreutils\PowerShellProfiles'
+$ProfilesRegPath = "$CoreutilsRegPath\PowerShellProfiles"
 
 function Remove-FileIfExists([string]$Path) {
     Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue -ErrorVariable removeErrors
@@ -109,7 +116,7 @@ function Update-PowerShellProfile([string]$Path, [bool] $Install, [bool] $UseBom
     if ($markerCount -ne 0 -and $markerCount -ne 2) {
         throw "Invalid coreutils section markers in PowerShell profile: $Path"
     }
-    if ($RefreshOnly -and $markerCount -eq 0) {
+    if ((!$Install -or $RefreshOnly) -and $markerCount -eq 0) {
         return $true
     }
 
@@ -256,10 +263,12 @@ function Get-ProfilePlan([bool] $Install, [string]$Scope) {
         return $obj
     }
 
-    foreach ($profilePath in Get-MsiPwshProfilePaths) {
-        $entry = Add $profilePath
-        if ($allUsersInstall) {
-            $entry.Install = $true
+    if ($InstallScope -eq 'Machine') {
+        foreach ($profilePath in Get-MsiPwshProfilePaths) {
+            $entry = Add $profilePath
+            if ($allUsersInstall) {
+                $entry.Install = $true
+            }
         }
     }
 
@@ -311,8 +320,10 @@ function Get-RefreshProfilePlan {
         }
     }
 
-    foreach ($profilePath in Get-MsiPwshProfilePaths) {
-        Add $profilePath
+    if ($InstallScope -eq 'Machine') {
+        foreach ($profilePath in Get-MsiPwshProfilePaths) {
+            Add $profilePath
+        }
     }
     foreach ($r in Get-RecordedProfiles) {
         Add $r.Path
